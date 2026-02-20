@@ -1,53 +1,29 @@
 /*
  * ============================================
- * VITAL LINK - ESP32/NodeMCU with MAX30105
+ * VITAL LINK - NodeMCU with MAX30100
  * ============================================
  * 
- * This code reads SpO2 and Heart Rate (BPM) from MAX30105 sensor
- * and sends data to the Vital Link server.
+ * Reads SpO2 and Heart Rate from MAX30100 sensor
+ * and sends data to Vital Link server.
  * 
- * Hardware Connections (MAX30105 to ESP32/NodeMCU):
- * -------------------------------------------------
- * MAX30105    ->    ESP32/NodeMCU
- * VIN         ->    3.3V
- * GND         ->    GND
- * SDA         ->    GPIO 21 (ESP32) / D2 (NodeMCU)
- * SCL         ->    GPIO 22 (ESP32) / D1 (NodeMCU)
- * 
- * Required Libraries (Install via Arduino Library Manager):
- * - SparkFun MAX3010x Pulse and Proximity Sensor Library
- * - WiFi (built-in for ESP32)
- * - ESP8266WiFi (for NodeMCU)
- * - HTTPClient
- * 
+ * Hardware: NodeMCU ESP8266 + MAX30100
+ * Wiring:
+ *   MAX30100 VIN  -> 3.3V
+ *   MAX30100 GND  -> GND
+ *   MAX30100 SDA  -> D2
+ *   MAX30100 SCL  -> D1
  */
 
-// ============================================
-// SELECT YOUR BOARD (uncomment one)
-// ============================================
-#define ESP32_BOARD
-// #define NODEMCU_BOARD
-
-// ============================================
-// INCLUDES
-// ============================================
-#ifdef ESP32_BOARD
-  #include <WiFi.h>
-#else
-  #include <ESP8266WiFi.h>
-#endif
-
-#include <HTTPClient.h>
+#include <ESP8266WiFi.h>
+#include <ESP8266HTTPClient.h>
+#include <WiFiClient.h>
 #include <Wire.h>
-#include "MAX30105.h"
-#include "heartRate.h"
-#include "spo2_algorithm.h"
 
 // ============================================
 // WIFI CONFIGURATION - CHANGE THESE!
 // ============================================
-const char* ssid = "realme";           // Your WiFi name
-const char* password = "12345678";    // Your WiFi password
+const char* ssid = "realme";
+const char* password = "12345678";
 
 // ============================================
 // SERVER CONFIGURATION
@@ -55,29 +31,22 @@ const char* password = "12345678";    // Your WiFi password
 const char* serverURL = "https://vitallink-tyc6.onrender.com/api/vitals";
 
 // ============================================
-// SENSOR SETUP
+// MAX30100 SENSOR
 // ============================================
-MAX30105 particleSensor;
+#define MAX30100_ADDR 0x57
 
-// Variables for heart rate calculation
-const byte RATE_SIZE = 4;
-byte rates[RATE_SIZE];
-byte rateSpot = 0;
-long lastBeat = 0;
-float beatsPerMinute;
-int beatAvg;
-
-// Variables for SpO2 calculation
-uint32_t irBuffer[100];
-uint32_t redBuffer[100];
-int32_t spo2;
-int8_t validSPO2;
-int32_t heartRate;
-int8_t validHeartRate;
-
-// Timing
+unsigned long lastBeatTime = 0;
+unsigned long lastPrintTime = 0;
 unsigned long lastSendTime = 0;
 const unsigned long sendInterval = 3000;  // Send data every 3 seconds
+
+float bpm = 0;
+float spo2 = 0;
+
+float irAvg = 0;
+float irPrev = 0;
+
+bool fingerPresent = false;
 
 // ============================================
 // SETUP
@@ -86,30 +55,16 @@ void setup() {
   Serial.begin(115200);
   Serial.println();
   Serial.println("============================================");
-  Serial.println("   VITAL LINK - ESP32 MAX30105 Sensor");
+  Serial.println("   VITAL LINK - NodeMCU MAX30100 Sensor");
   Serial.println("============================================");
 
-  // Initialize I2C
-  #ifdef ESP32_BOARD
-    Wire.begin(21, 22);  // SDA, SCL for ESP32
-  #else
-    Wire.begin(D2, D1);  // SDA, SCL for NodeMCU
-  #endif
+  // Initialize I2C for NodeMCU
+  Wire.begin(D2, D1);   // SDA, SCL
+  delay(100);
 
-  // Initialize MAX30105 sensor
-  Serial.print("Initializing MAX30105 sensor...");
-  if (!particleSensor.begin(Wire, I2C_SPEED_FAST)) {
-    Serial.println(" FAILED!");
-    Serial.println("MAX30105 not found. Check wiring.");
-    while (1);
-  }
-  Serial.println(" SUCCESS!");
-
-  // Configure sensor
-  particleSensor.setup();
-  particleSensor.setPulseAmplitudeRed(0x0A);   // Turn Red LED to low
-  particleSensor.setPulseAmplitudeGreen(0);    // Turn off Green LED
-  particleSensor.setPulseAmplitudeIR(0x1F);    // IR LED for SpO2
+  // Initialize MAX30100
+  initMAX30100();
+  Serial.println("MAX30100 Ready");
 
   // Connect to WiFi
   connectWiFi();
@@ -123,77 +78,59 @@ void setup() {
 // MAIN LOOP
 // ============================================
 void loop() {
-  // Read sensor data
-  readSensorData();
 
-  // Send data to server every 3 seconds
-  if (millis() - lastSendTime >= sendInterval) {
-    if (beatAvg > 0 && spo2 > 0) {
-      sendVitalsToServer(spo2, beatAvg);
+  long ir, red;
+  readMAX30100(ir, red);
+
+  // Moving average baseline
+  irAvg = 0.95 * irAvg + 0.05 * ir;
+
+  // ---- Finger detection ----
+  if (irAvg < 2000) {
+    if (fingerPresent) {
+      Serial.println("Place finger on sensor");
+      fingerPresent = false;
+    }
+    bpm = 0;
+    spo2 = 0;
+    delay(300);
+    return;
+  }
+  fingerPresent = true;
+
+  // ---- Heartbeat detection ----
+  detectBeat(ir);
+
+  // ---- SpO2 calculation ----
+  if (bpm > 35) {
+    spo2 = computeSpO2(ir, red);
+  }
+
+  // ---- Print every 2 seconds ----
+  if (millis() - lastPrintTime > 2000) {
+
+    if (bpm > 35) {
+      Serial.print("Heart Rate: ");
+      Serial.print(bpm, 1);
+      Serial.print(" BPM | SpO2: ");
+      Serial.print(spo2, 1);
+      Serial.println(" %");
     } else {
-      Serial.println("No valid reading - place finger on sensor");
+      Serial.println("Measuring...");
+    }
+
+    lastPrintTime = millis();
+  }
+
+  // ---- Send data to server every 3 seconds ----
+  if (millis() - lastSendTime >= sendInterval) {
+    if (bpm > 35 && spo2 > 0) {
+      sendVitalsToServer((int)spo2, (int)bpm);
     }
     lastSendTime = millis();
   }
-}
 
-// ============================================
-// READ SENSOR DATA
-// ============================================
-void readSensorData() {
-  long irValue = particleSensor.getIR();
-
-  // Check if finger is placed on sensor
-  if (irValue < 50000) {
-    Serial.println("No finger detected");
-    beatAvg = 0;
-    spo2 = 0;
-    return;
-  }
-
-  // Check for beat
-  if (checkForBeat(irValue) == true) {
-    long delta = millis() - lastBeat;
-    lastBeat = millis();
-
-    beatsPerMinute = 60 / (delta / 1000.0);
-
-    if (beatsPerMinute < 255 && beatsPerMinute > 20) {
-      rates[rateSpot++] = (byte)beatsPerMinute;
-      rateSpot %= RATE_SIZE;
-
-      // Calculate average BPM
-      beatAvg = 0;
-      for (byte x = 0; x < RATE_SIZE; x++) {
-        beatAvg += rates[x];
-      }
-      beatAvg /= RATE_SIZE;
-    }
-  }
-
-  // Read SpO2 (simplified calculation)
-  // For accurate SpO2, use the full algorithm with 100 samples
-  uint32_t red = particleSensor.getRed();
-  uint32_t ir = particleSensor.getIR();
-  
-  // Simple SpO2 estimation (for demo purposes)
-  // Real SpO2 requires calibration and proper algorithm
-  if (ir > 50000 && red > 50000) {
-    float ratio = (float)red / (float)ir;
-    // Simplified SpO2 formula (approximate)
-    spo2 = 110 - 25 * ratio;
-    if (spo2 > 100) spo2 = 100;
-    if (spo2 < 0) spo2 = 0;
-  }
-
-  // Print readings
-  Serial.print("IR: ");
-  Serial.print(irValue);
-  Serial.print(" | BPM: ");
-  Serial.print(beatAvg);
-  Serial.print(" | SpO2: ");
-  Serial.print(spo2);
-  Serial.println("%");
+  delay(25); // ~40 Hz
 }
 
 // ============================================
@@ -206,6 +143,9 @@ void sendVitalsToServer(int spo2Value, int bpmValue) {
     return;
   }
 
+  WiFiClientSecure client;
+  client.setInsecure();  // Skip certificate verification for HTTPS
+  
   HTTPClient http;
 
   // Build URL with query parameters
@@ -215,7 +155,7 @@ void sendVitalsToServer(int spo2Value, int bpmValue) {
   Serial.print("Sending to: ");
   Serial.println(url);
 
-  http.begin(url);
+  http.begin(client, url);
   
   int httpCode = http.GET();
 
@@ -263,4 +203,56 @@ void connectWiFi() {
     Serial.println();
     Serial.println("WiFi connection failed!");
   }
+}
+
+// ============================================
+// MAX30100 FUNCTIONS
+// ============================================
+void initMAX30100() {
+  writeReg(0x06, 0x03);  // SpO2 + HR mode
+  writeReg(0x07, 0x27);  // 100Hz sample rate
+  writeReg(0x09, 0x24);  // LED current
+}
+
+void readMAX30100(long &ir, long &red) {
+  Wire.beginTransmission(MAX30100_ADDR);
+  Wire.write(0x05);
+  Wire.endTransmission();
+
+  Wire.requestFrom(MAX30100_ADDR, 4);
+
+  ir  = ((long)Wire.read() << 8) | Wire.read();
+  red = ((long)Wire.read() << 8) | Wire.read();
+}
+
+void detectBeat(long ir) {
+  float signal = ir - irAvg;
+
+  if (signal > 100 && irPrev <= 100) {
+    unsigned long now = millis();
+
+    if (lastBeatTime > 0) {
+      float newBpm = 60000.0 / (now - lastBeatTime);
+      bpm = (bpm == 0) ? newBpm : (0.7 * bpm + 0.3 * newBpm);
+    }
+    lastBeatTime = now;
+  }
+  irPrev = signal;
+}
+
+float computeSpO2(long ir, long red) {
+  float ratio = (float)red / (float)ir;
+  float val = 110.0 - (25.0 * ratio);
+
+  if (val > 100) val = 100;
+  if (val < 90)  val = 90;
+
+  return val;
+}
+
+void writeReg(uint8_t reg, uint8_t val) {
+  Wire.beginTransmission(MAX30100_ADDR);
+  Wire.write(reg);
+  Wire.write(val);
+  Wire.endTransmission();
 }
